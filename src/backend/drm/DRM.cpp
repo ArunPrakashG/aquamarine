@@ -2617,7 +2617,12 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
     const bool NEEDS_RECONFIG = SNAPSHOT.needsReconfig() && !FORMAT_ONLY_FLIP;
 
-    const bool BLOCKING = NEEDS_RECONFIG || !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
+    // A commit that only moves or changes the hardware cursor keeps the buffer that is already on screen.
+    // Flip that same framebuffer with the new cursor plane state, non-blocking and paced by the page-flip
+    // event, so the consumer does not have to render a frame just to move the cursor.
+    const bool CURSOR_ONLY = isCursorOnlyCommit(SNAPSHOT);
+
+    const bool BLOCKING = NEEDS_RECONFIG || (!(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && !CURSOR_ONLY);
 
     const auto MODE = STATE.mode ? STATE.mode : STATE.customMode;
 
@@ -2643,12 +2648,12 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             connector->invalidateFrame();
         }
 
-        if (STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && connector->sched.frameInFlight()) {
+        if (STATE.enabled && ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) || CURSOR_ONLY) && connector->sched.frameInFlight()) {
             backend->backend->log(AQ_LOG_ERROR, "drm: Cannot commit when a page-flip is awaiting");
             return false;
         }
 
-        if (STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER))
+        if (STATE.enabled && ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) || CURSOR_ONLY))
             flags |= DRM_MODE_PAGE_FLIP_EVENT;
         if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER))
             flags |= DRM_MODE_PAGE_FLIP_ASYNC;
@@ -2699,7 +2704,10 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         return buf;
     };
 
-    if (STATE.buffer && STATE.enabled) {
+    if (CURSOR_ONLY) {
+        TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Cursor-only commit, keeping the framebuffer on screen"));
+        data.mainFB = connector->crtc->primary->front;
+    } else if (STATE.buffer && STATE.enabled) {
         TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Committed a buffer, updating state"));
 
         SP<CDRMFB> drmFB;
@@ -3151,6 +3159,26 @@ uint32_t Aquamarine::CDRMOutput::commitCapabilities() const {
     if (connector->crtc && connector->crtc->cursor)
         capabilities |= AQ_OUTPUT_COMMIT_CAPABILITY_LATE_CURSOR;
     return capabilities;
+}
+
+bool Aquamarine::CDRMOutput::isCursorOnlyCommit(const COutputState::CSnapshot& snapshot) const {
+    constexpr uint32_t CURSOR_PROPERTIES  = COutputState::AQ_OUTPUT_STATE_CURSOR_POS | COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE;
+    constexpr uint32_t ALLOWED_PROPERTIES = CURSOR_PROPERTIES | COutputState::AQ_OUTPUT_STATE_DAMAGE;
+
+    const auto&        STATE     = snapshot.state();
+    const auto         COMMITTED = STATE.committed;
+
+    if (!(COMMITTED & CURSOR_PROPERTIES) || (COMMITTED & ~ALLOWED_PROPERTIES))
+        return false;
+
+    if (!STATE.enabled || STATE.presentationMode != AQ_OUTPUT_PRESENTATION_VSYNC || snapshot.needsReconfig() || lastCommitNoBuffer)
+        return false;
+
+    if (!connector->crtc || !connector->crtc->cursor || !connector->crtc->primary || !connector->crtc->primary->front || connector->crtc->primary->front->dead)
+        return false;
+
+    // the legacy path has its own cursor ioctls; only atomic can flip the same framebuffer with new plane state.
+    return backend->atomic;
 }
 
 Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const SCommitOptions& options) {
