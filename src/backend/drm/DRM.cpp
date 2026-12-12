@@ -2873,7 +2873,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
     if (acquiredModesetBuffer && (onlyTest || !ok))
         swapchain->rollback();
 
-    if (!ok && !data.modeset && !connector->commitTainted) {
+    // a failed cursor-only commit is not worth a modeset: the consumer falls back to a full frame.
+    if (!ok && !data.modeset && !connector->commitTainted && !CURSOR_ONLY) {
         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
         // to avoid doing this over and over.
         data.modeset  = true;
